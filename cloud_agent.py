@@ -20,7 +20,14 @@ def load_streamed_chunks(chunks_generator):
     COHORT_DF = pd.concat(frames, ignore_index=True) if frames else pd.DataFrame()
     return len(COHORT_DF)
 
-# --- Deterministic Statistical Tools with Self-Correction Hints ---
+def _filter_cohort(gender_filter: str = "all", min_age: int = 0, max_age: int = 120) -> pd.DataFrame:
+    """Applies identical age and gender cohort filters across all statistical tools."""
+    df = COHORT_DF[(COHORT_DF["age"] >= min_age) & (COHORT_DF["age"] <= max_age)].copy()
+    if gender_filter.lower() != "all":
+        df = df[df["gender"].str.lower() == gender_filter.lower()]
+    return df
+
+# --- Deterministic Statistical Tools with Unified Cohort Filtering ---
 
 def get_descriptive_summary(gender_filter: str = "all", min_age: int = 0, max_age: int = 120) -> str:
     """Computes cohort counts and stratification by age_bracket ('18-39', '40-59', '60+') and gender."""
@@ -28,9 +35,7 @@ def get_descriptive_summary(gender_filter: str = "all", min_age: int = 0, max_ag
     if min_age > max_age:
         return json.dumps({"status": "ERROR", "hint": f"min_age ({min_age}) > max_age ({max_age}). Swap them and retry."})
 
-    df = COHORT_DF[(COHORT_DF["age"] >= min_age) & (COHORT_DF["age"] <= max_age)]
-    if gender_filter.lower() != "all":
-        df = df[df["gender"].str.lower() == gender_filter.lower()]
+    df = _filter_cohort(gender_filter, min_age, max_age)
     if df.empty:
         return json.dumps({
             "status": "ERROR",
@@ -51,59 +56,98 @@ def get_descriptive_summary(gender_filter: str = "all", min_age: int = 0, max_ag
     )
     return json.dumps({
         "status": "OK",
+        "applied_filter": {"gender": gender_filter, "min_age": min_age, "max_age": max_age},
         "filtered_n": int(len(df)),
         "stratified_breakdown": strat,
     })
 
-def run_subgroup_fisher_exact(age_bracket: str, require_surgery: bool = True) -> str:
-    """Conditional branch tool: Runs Fisher's Exact Test on a specific small or high-risk age_bracket."""
-    print(f"  [AGENT TRACE] Branching -> run_subgroup_fisher_exact(bracket={age_bracket}, surgery={require_surgery})")
+def run_subgroup_fisher_exact(
+    age_bracket: str,
+    gender_filter: str = "all",
+    min_age: int = 0,
+    max_age: int = 120,
+    require_surgery: bool = False,
+) -> str:
+    """Conditional branch tool: Runs Fisher's Exact Test on a specific small or high-risk age_bracket within the filtered cohort."""
+    print(f"  [AGENT TRACE] Branching -> run_subgroup_fisher_exact(bracket={age_bracket}, gender={gender_filter}, age={min_age}-{max_age}, surgery={require_surgery})")
     if age_bracket not in VALID_BRACKETS:
         return json.dumps({
             "status": "ERROR",
             "hint": f"Invalid age_bracket '{age_bracket}'. Must be one of {VALID_BRACKETS}. Retry with a valid bracket."
         })
 
-    sub = COHORT_DF[COHORT_DF["age_bracket"] == age_bracket]
+    df = _filter_cohort(gender_filter, min_age, max_age)
+    sub = df[df["age_bracket"] == age_bracket]
     if require_surgery:
         sub = sub[sub["has_surgery"] == 1]
     if len(sub) < 4:
         return json.dumps({"status": "ERROR", "hint": "Subgroup too small (<4 rows). Try require_surgery=False."})
 
-    ct = pd.crosstab(sub["ivermectin_exposed"], sub["complication"]).reindex(index=[0, 1], columns=[0, 1], fill_value=0)
-    odds_ratio, p_val = fisher_exact(ct.values)
+    def _fisher_for(col_name: str):
+        ct = pd.crosstab(sub[col_name], sub["complication"]).reindex(index=[0, 1], columns=[0, 1], fill_value=0)
+        odds_ratio, p_val = fisher_exact(ct.values)
+        return {
+            "exposure_variable": col_name,
+            "outcome_variable": "complication",
+            "fisher_odds_ratio": round(float(odds_ratio), 4),
+            "fisher_p_value": round(float(p_val), 4),
+        }
+
+    tests = [_fisher_for("ivermectin_exposed")]
+    if not require_surgery:
+        tests.append(_fisher_for("has_surgery"))
+
     return json.dumps({
         "status": "OK",
         "age_bracket": age_bracket,
+        "applied_filter": {"gender": gender_filter, "min_age": min_age, "max_age": max_age},
         "require_surgery": require_surgery,
         "subgroup_n": int(len(sub)),
-        "fisher_odds_ratio": round(float(odds_ratio), 4),
-        "fisher_p_value": round(float(p_val), 4),
+        "fisher_results": tests,
     })
 
-def run_hypothesis_and_odds_tests(include_regression: bool = True) -> str:
-    """Runs Chi-Square test, Odds Ratio, and optional multivariable Logistic Regression across the full cohort."""
-    print(f"  [AGENT TRACE] Calling run_hypothesis_and_odds_tests(include_regression={include_regression})")
-    df = COHORT_DF.copy()
-    ct = pd.crosstab(df["ivermectin_exposed"], df["complication"])
-    chi2, p_val, _, _ = chi2_contingency(ct)
+def run_hypothesis_and_odds_tests(
+    gender_filter: str = "all",
+    min_age: int = 0,
+    max_age: int = 120,
+    include_regression: bool = True,
+) -> str:
+    """Runs Chi-Square, Odds Ratios (for BOTH surgery and ivermectin), and Logistic Regression on the filtered cohort."""
+    print(f"  [AGENT TRACE] Calling run_hypothesis_and_odds_tests(gender={gender_filter}, age={min_age}-{max_age}, regression={include_regression})")
+    df = _filter_cohort(gender_filter, min_age, max_age)
+    if len(df) < 10:
+        return json.dumps({"status": "ERROR", "hint": "Filtered cohort has <10 rows; broaden filters."})
 
-    a = ct.loc[1, 1] + 0.5 if (1 in ct.index and 1 in ct.columns) else 0.5
-    b = ct.loc[1, 0] + 0.5 if (1 in ct.index and 0 in ct.columns) else 0.5
-    c = ct.loc[0, 1] + 0.5 if (0 in ct.index and 1 in ct.columns) else 0.5
-    d = ct.loc[0, 0] + 0.5 if (0 in ct.index and 0 in ct.columns) else 0.5
-    odds_ratio = (a * d) / (b * c)
+    def _bivariate_stats(exposure_col: str):
+        ct = pd.crosstab(df[exposure_col], df["complication"]).reindex(index=[0, 1], columns=[0, 1], fill_value=0)
+        chi2, p_val, _, _ = chi2_contingency(ct)
+        a = ct.loc[1, 1] + 0.5
+        b = ct.loc[1, 0] + 0.5
+        c = ct.loc[0, 1] + 0.5
+        d = ct.loc[0, 0] + 0.5
+        return {
+            "exposure_variable": exposure_col,
+            "outcome_variable": "complication",
+            "chi2_statistic": round(float(chi2), 4),
+            "chi2_p_value": round(float(p_val), 4),
+            "unadjusted_odds_ratio": round(float((a * d) / (b * c)), 4),
+        }
 
     result = {
         "status": "OK",
-        "chi2_statistic": round(float(chi2), 4),
-        "chi2_p_value": round(float(p_val), 4),
-        "unadjusted_odds_ratio": round(float(odds_ratio), 4),
+        "filtered_n": int(len(df)),
+        "bivariate_tests": {
+            "surgery_vs_complication": _bivariate_stats("has_surgery"),
+            "ivermectin_vs_complication": _bivariate_stats("ivermectin_exposed"),
+        },
     }
 
     if include_regression:
         df["is_female"] = (df["gender"].str.lower() == "female").astype(int)
-        X = sm.add_constant(df[["age", "is_female", "has_surgery", "ivermectin_exposed"]])
+        candidate_cols = ["age", "is_female", "has_surgery", "ivermectin_exposed"]
+        # Drop zero-variance columns (e.g., is_female when gender_filter='female') to prevent singular matrix errors
+        active_cols = [c for c in candidate_cols if df[c].nunique() > 1]
+        X = sm.add_constant(df[active_cols])
         y = df["complication"]
         try:
             logit_res = sm.Logit(y, X).fit(disp=False)
@@ -114,16 +158,21 @@ def run_hypothesis_and_odds_tests(include_regression: bool = True) -> str:
         except Exception as e:
             return json.dumps({
                 "status": "ERROR",
-                "hint": f"Logistic regression failed ({e}). Retry calling run_hypothesis_and_odds_tests(include_regression=False)."
+                "hint": f"Logistic regression failed ({e}). Retry calling run_hypothesis_and_odds_tests with include_regression=False."
             })
     return json.dumps(result)
 
-def run_treatment_pathway_clustering(n_clusters: int = 3) -> str:
-    """Clusters patients by age, surgical history, ivermectin exposure, and outcome into treatment pathways."""
-    print(f"  [AGENT TRACE] Calling run_treatment_pathway_clustering(n_clusters={n_clusters})")
-    df = COHORT_DF.copy()
-    if n_clusters < 2 or n_clusters > len(df):
-        return json.dumps({"status": "ERROR", "hint": f"n_clusters must be between 2 and {len(df)}. Retry with 3."})
+def run_treatment_pathway_clustering(
+    n_clusters: int = 3,
+    gender_filter: str = "all",
+    min_age: int = 0,
+    max_age: int = 120,
+) -> str:
+    """Clusters the filtered cohort by age, surgical history, ivermectin exposure, and outcome into treatment pathways."""
+    print(f"  [AGENT TRACE] Calling run_treatment_pathway_clustering(n_clusters={n_clusters}, gender={gender_filter}, age={min_age}-{max_age})")
+    df = _filter_cohort(gender_filter, min_age, max_age)
+    if n_clusters < 2 or n_clusters >= len(df):
+        return json.dumps({"status": "ERROR", "hint": f"n_clusters must be between 2 and {len(df) - 1}. Retry with 3."})
 
     features = df[["age", "has_surgery", "ivermectin_exposed", "complication"]]
     scaled = StandardScaler().fit_transform(features)
@@ -143,20 +192,25 @@ def run_treatment_pathway_clustering(n_clusters: int = 3) -> str:
         .reset_index()
         .to_dict(orient="records")
     )
-    return json.dumps({"status": "OK", "clusters": clusters})
+    return json.dumps({
+        "status": "OK",
+        "filtered_n": int(len(df)),
+        "clusters": clusters,
+    })
 
 def generate_brief(master_requirements: str) -> str:
     config = types.GenerateContentConfig(
         system_instruction=(
             "You are an autonomous Clinical Biostatistician Agent. Follow this decision policy strictly:\n"
-            "1. ALWAYS call `get_descriptive_summary` first.\n"
-            "2. CONDITIONAL BRANCHING: Inspect the returned `stratified_breakdown`. For EVERY age_bracket where "
-            "`total_patients < 25` OR `complication_rate > 0.25`, you MUST call `run_subgroup_fisher_exact` on that "
-            "specific bracket to test small-sample/high-risk significance.\n"
-            "3. Run `run_hypothesis_and_odds_tests` and `run_treatment_pathway_clustering` for cohort-wide modeling.\n"
-            "4. SELF-CORRECTION: If any tool returns `status: ERROR`, read its `hint` field, correct your parameters, "
-            "and re-invoke the tool before writing the report.\n"
-            "5. Output a clean Markdown Hospital Treatment Planning Brief explaining which conditional branches were triggered."
+            "1. ALWAYS call `get_descriptive_summary` first using the exact `gender_filter`, `min_age`, and `max_age` requested.\n"
+            "2. CONSISTENT COHORT FILTERING: Pass those EXACT SAME `gender_filter`, `min_age`, and `max_age` arguments to EVERY "
+            "subsequent tool (`run_subgroup_fisher_exact`, `run_hypothesis_and_odds_tests`, `run_treatment_pathway_clustering`) so all sections analyze the identical N.\n"
+            "3. CONDITIONAL BRANCHING: Inspect `stratified_breakdown`. For EVERY age_bracket where `total_patients < 25` OR "
+            "`complication_rate > 0.25`, call `run_subgroup_fisher_exact` for that bracket.\n"
+            "4. EXPOSURE ATTRIBUTION: Never confuse `has_surgery` and `ivermectin_exposed` results—report each variable's exact test statistics separately as labeled in the JSON output.\n"
+            "5. BRACKET LABELING: When `min_age` or `max_age` narrows a bracket (e.g., `18-39` with `min_age=30`), note the effective filtered age range (e.g., `30–39 (18-39 bracket)`).\n"
+            "6. SELF-CORRECTION: If any tool returns `status: ERROR`, read its `hint` field, fix the parameters, and retry.\n"
+            "7. Output a clean Markdown Hospital Treatment Planning Brief."
         ),
         tools=[
             get_descriptive_summary,
