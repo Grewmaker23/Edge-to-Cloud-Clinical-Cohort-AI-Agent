@@ -1,4 +1,6 @@
 import json, os
+from pathlib import Path
+import numpy as np
 import pandas as pd
 from scipy.stats import chi2_contingency, fisher_exact
 import statsmodels.api as sm
@@ -9,7 +11,16 @@ from google import genai
 from google.genai import types
 
 load_dotenv()
-client = genai.Client(api_key=os.getenv("GEMINI_API_KEY"))
+GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
+GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite")
+BRIEF_OUTPUT_PATH = Path(
+    os.getenv("BRIEF_OUTPUT_PATH", "./outputs/treatment_planning_brief.md")
+).expanduser().resolve()
+
+if not GEMINI_API_KEY:
+    raise RuntimeError("GEMINI_API_KEY is required; set it in your .env before running the cloud agent.")
+
+client = genai.Client(api_key=GEMINI_API_KEY)
 
 COHORT_DF = pd.DataFrame()
 VALID_BRACKETS = ["18-39", "40-59", "60+"]
@@ -86,11 +97,14 @@ def run_subgroup_fisher_exact(
     def _fisher_for(col_name: str):
         ct = pd.crosstab(sub[col_name], sub["complication"]).reindex(index=[0, 1], columns=[0, 1], fill_value=0)
         odds_ratio, p_val = fisher_exact(ct.values)
+        # Exposure value 0 is the reference group; column 1 is complication.
+        zero_events_in_reference = bool(np.isinf(odds_ratio) and ct.loc[0, 1] == 0)
         return {
             "exposure_variable": col_name,
             "outcome_variable": "complication",
             "fisher_odds_ratio": round(float(odds_ratio), 4),
             "fisher_p_value": round(float(p_val), 4),
+            "zero_events_in_reference": zero_events_in_reference,
         }
 
     tests = [_fisher_for("ivermectin_exposed")]
@@ -101,6 +115,12 @@ def run_subgroup_fisher_exact(
         "status": "OK",
         "age_bracket": age_bracket,
         "applied_filter": {"gender": gender_filter, "min_age": min_age, "max_age": max_age},
+        "analysis_scope": (
+            "Full age bracket within the applied cohort; when gender_filter is 'all', results include all genders "
+            "and are not limited to the individual gender stratum that triggered the threshold."
+            if gender_filter.lower() == "all"
+            else f"This age bracket within the requested gender cohort ({gender_filter}); no other genders are included."
+        ),
         "require_surgery": require_surgery,
         "subgroup_n": int(len(sub)),
         "fisher_results": tests,
@@ -151,8 +171,15 @@ def run_hypothesis_and_odds_tests(
         y = df["complication"]
         try:
             logit_res = sm.Logit(y, X).fit(disp=False)
+            ci_bounds = np.exp(logit_res.conf_int())
             result["logistic_regression"] = {
-                k: {"coef": round(float(logit_res.params[k]), 4), "p_value": round(float(logit_res.pvalues[k]), 4)}
+                k: {
+                    "coef": round(float(logit_res.params[k]), 4),
+                    "adjusted_or": round(float(np.exp(logit_res.params[k])), 4),
+                    "ci_lower": round(float(ci_bounds.loc[k, 0]), 4),
+                    "ci_upper": round(float(ci_bounds.loc[k, 1]), 4),
+                    "p_value": round(float(logit_res.pvalues[k]), 4),
+                }
                 for k in logit_res.params.index
             }
         except Exception as e:
@@ -168,13 +195,13 @@ def run_treatment_pathway_clustering(
     min_age: int = 0,
     max_age: int = 120,
 ) -> str:
-    """Clusters the filtered cohort by age, surgical history, ivermectin exposure, and outcome into treatment pathways."""
+    """Clusters on baseline age, surgical history, and ivermectin exposure, then summarizes outcomes post hoc."""
     print(f"  [AGENT TRACE] Calling run_treatment_pathway_clustering(n_clusters={n_clusters}, gender={gender_filter}, age={min_age}-{max_age})")
     df = _filter_cohort(gender_filter, min_age, max_age)
     if n_clusters < 2 or n_clusters >= len(df):
         return json.dumps({"status": "ERROR", "hint": f"n_clusters must be between 2 and {len(df) - 1}. Retry with 3."})
 
-    features = df[["age", "has_surgery", "ivermectin_exposed", "complication"]]
+    features = df[["age", "has_surgery", "ivermectin_exposed"]]
     scaled = StandardScaler().fit_transform(features)
     km = KMeans(n_clusters=n_clusters, random_state=42, n_init=10)
     df["cluster"] = km.fit_predict(scaled)
@@ -186,7 +213,7 @@ def run_treatment_pathway_clustering(
             mean_age=("age", "mean"),
             surgery_pct=("has_surgery", "mean"),
             ivermectin_pct=("ivermectin_exposed", "mean"),
-            complication_pct=("complication", "mean"),
+            complication_rate=("complication", "mean"),
         )
         .round(3)
         .reset_index()
@@ -207,10 +234,14 @@ def generate_brief(master_requirements: str) -> str:
             "subsequent tool (`run_subgroup_fisher_exact`, `run_hypothesis_and_odds_tests`, `run_treatment_pathway_clustering`) so all sections analyze the identical N.\n"
             "3. CONDITIONAL BRANCHING: Inspect `stratified_breakdown`. For EVERY age_bracket where `total_patients < 25` OR "
             "`complication_rate > 0.25`, call `run_subgroup_fisher_exact` for that bracket.\n"
-            "4. EXPOSURE ATTRIBUTION: Never confuse `has_surgery` and `ivermectin_exposed` results—report each variable's exact test statistics separately as labeled in the JSON output.\n"
-            "5. BRACKET LABELING: When `min_age` or `max_age` narrows a bracket (e.g., `18-39` with `min_age=30`), note the effective filtered age range (e.g., `30–39 (18-39 bracket)`).\n"
-            "6. SELF-CORRECTION: If any tool returns `status: ERROR`, read its `hint` field, fix the parameters, and retry.\n"
-            "7. Output a clean Markdown Hospital Treatment Planning Brief."
+            "4. FISHER TEST SCOPE: In Section 3, identify the gender stratum (if any) that triggered each test. Explicitly state whether Fisher's exact test covers the full age bracket in the applied cohort or only the individual gender stratum. The tool tests the full age bracket within `gender_filter`; when `gender_filter='all'`, that includes all genders, even if one gender stratum triggered the threshold.\n"
+            "5. FISHER ZERO-EVENT NOTE: For any Fisher result with `zero_events_in_reference: true`, report `OR = ∞ (0 events in reference group)` and explain that this reflects a zero-event reference cell, not a precise or certain effect.\n"
+            "6. EXPOSURE ATTRIBUTION: Never confuse `has_surgery` and `ivermectin_exposed` results—report each variable's exact test statistics separately as labeled in the JSON output.\n"
+            "7. REGRESSION REPORTING: In Section 2, report each logistic-regression term's log-odds coefficient (`coef`), adjusted odds ratio (`adjusted_or`, labeled aOR), 95% confidence interval (`ci_lower` to `ci_upper`), and `p_value`. Identify the reference coding for categorical predictors when available.\n"
+            "8. BRACKET LABELING: When `min_age` or `max_age` narrows a bracket (e.g., `18-39` with `min_age=30`), note the effective filtered age range (e.g., `30–39 (18-39 bracket)`).\n"
+            "9. OBSERVATIONAL AND PROVENANCE GUARDRAIL: Immediately below the title/header metadata and before Section 1, include this concise blockquote exactly: `> **Observational & provenance note:** Findings are derived from retrospective/simulated cohort records without baseline illness severity scores, comorbidities, or dosage timing. They represent observational associations, not causal contraindications, and are not standalone downstream clinical decision support.`\n"
+            "10. SELF-CORRECTION: If any tool returns `status: ERROR`, read its `hint` field, fix the parameters, and retry.\n"
+            "11. Output a clean Markdown Hospital Treatment Planning Brief."
         ),
         tools=[
             get_descriptive_summary,
@@ -221,7 +252,7 @@ def generate_brief(master_requirements: str) -> str:
         temperature=0.1,
     )
     response = client.models.generate_content(
-        model="gemini-3.5-flash-lite",
+        model=GEMINI_MODEL,
         contents=master_requirements,
         config=config,
     )

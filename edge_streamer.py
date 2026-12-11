@@ -1,17 +1,34 @@
-import hashlib, json, glob, os
+from __future__ import annotations
+import hashlib
+import json
+import os
 from datetime import date
+from pathlib import Path
 
-SALT = os.getenv("EDGE_SALT", "hospital_local_salt_2026")
+from dotenv import load_dotenv
+
+load_dotenv()
+
+DEFAULT_DATA_DIR = Path(os.getenv("FHIR_DATA_DIR", "./sim_fhir_bundles")).expanduser().resolve()
+
+
+def _get_hash_salt() -> str:
+    salt = os.getenv("EDGE_HASH_SALT")
+    if not salt:
+        raise RuntimeError("EDGE_HASH_SALT is required; set it in your .env before streaming FHIR data.")
+    return salt
 
 def calc_age(birth_date_str: str) -> int:
     born = date.fromisoformat(birth_date_str)
     today = date.today()
     return today.year - born.year - ((today.month, today.day) < (born.month, born.day))
 
-def extract_and_chunk(data_dir: str, chunk_size: int = 25):
+def extract_and_chunk(data_dir: str | Path = DEFAULT_DATA_DIR, chunk_size: int = 25):
     """Streams FHIR JSON bundles with minimal RAM, strips PHI, and yields anonymized chunks."""
+    data_path = Path(data_dir).expanduser().resolve()
+    salt = _get_hash_salt()
     batch = []
-    for filepath in glob.glob(os.path.join(data_dir, "*.json")):
+    for filepath in sorted(data_path.glob("*.json")):
         with open(filepath, "r", encoding="utf-8") as f:
             bundle = json.load(f)
 
@@ -27,7 +44,7 @@ def extract_and_chunk(data_dir: str, chunk_size: int = 25):
 
             if rtype == "Patient":
                 raw_id = res.get("id", "unknown")
-                patient_info["anon_id"] = hashlib.sha256(f"{SALT}:{raw_id}".encode()).hexdigest()[:12]
+                patient_info["anon_id"] = hashlib.sha256(f"{salt}:{raw_id}".encode()).hexdigest()[:12]
                 patient_info["gender"] = res.get("gender", "unknown")
                 if "birthDate" in res:
                     patient_info["age"] = calc_age(res["birthDate"])
