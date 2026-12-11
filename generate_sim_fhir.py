@@ -1,6 +1,15 @@
-import json, os, random
+import json
+import os
+import random
+from pathlib import Path
 
-os.makedirs("edge_data", exist_ok=True)
+from dotenv import load_dotenv
+
+load_dotenv()
+
+DATA_DIR = Path(os.getenv("FHIR_DATA_DIR", "./sim_fhir_bundles")).expanduser().resolve()
+DATA_DIR.mkdir(parents=True, exist_ok=True)
+
 surgeries = ["Appendectomy", "Laparoscopic Cholecystectomy", "Coronary Bypass", "Knee Arthroplasty"]
 
 for i in range(1, 121):
@@ -29,7 +38,7 @@ for i in range(1, 121):
         entries.append({"resource": {"resourceType": "MedicationRequest", "medicationCodeableConcept": {"text": "Ivermectin 12mg Oral Tablet"}}})
     entries.append({"resource": {"resourceType": "Observation", "code": {"text": "PostOp_Complication"}, "valueInteger": comp}})
 
-    with open(f"edge_data/bundle_{i:03d}.json", "w") as f:
+    with (DATA_DIR / f"bundle_{i:03d}.json").open("w", encoding="utf-8") as f:
         json.dump({"resourceType": "Bundle", "type": "collection", "entry": entries}, f)
 
-print("Generated 120 FHIR R4 JSON bundles in edge_data/")
+print(f"Generated 120 FHIR R4 JSON bundles in {DATA_DIR}")

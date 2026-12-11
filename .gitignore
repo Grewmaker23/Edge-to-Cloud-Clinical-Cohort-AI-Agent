@@ -3,5 +3,7 @@
 __pycache__/
 *.pyc
 .DS_Store
+sim_fhir_bundles/
+outputs/
 edge_data/*.json
 !edge_data/sample_bundle.json

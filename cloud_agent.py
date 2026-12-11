@@ -1,4 +1,5 @@
 import json, os
+from pathlib import Path
 import pandas as pd
 from scipy.stats import chi2_contingency, fisher_exact
 import statsmodels.api as sm
@@ -9,7 +10,16 @@ from google import genai
 from google.genai import types
 
 load_dotenv()
-client = genai.Client(api_key=os.getenv("GEMINI_API_KEY"))
+GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
+GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite")
+BRIEF_OUTPUT_PATH = Path(
+    os.getenv("BRIEF_OUTPUT_PATH", "./outputs/treatment_planning_brief.md")
+).expanduser().resolve()
+
+if not GEMINI_API_KEY:
+    raise RuntimeError("GEMINI_API_KEY is required; set it in your .env before running the cloud agent.")
+
+client = genai.Client(api_key=GEMINI_API_KEY)
 
 COHORT_DF = pd.DataFrame()
 VALID_BRACKETS = ["18-39", "40-59", "60+"]
@@ -221,7 +231,7 @@ def generate_brief(master_requirements: str) -> str:
         temperature=0.1,
     )
     response = client.models.generate_content(
-        model="gemini-3.5-flash-lite",
+        model=GEMINI_MODEL,
         contents=master_requirements,
         config=config,
     )
